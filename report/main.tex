@@ -1,0 +1,613 @@
+%% Group 9, Big Data Analysis final report, in the ACM large two-column
+%% format (acmart, acmtog) used by the course template.
+%% Compile with XeLaTeX (author names contain Vietnamese characters):
+%%   xelatex main; bibtex main; xelatex main; xelatex main
+%% Numbers, tables, and figures are generated from the Kaggle outputs by
+%%   HMDA_STYLE=acm python3 build_report_assets.py <results folder> <this folder>
+%% The option nonacm removes the ACM rights block, journal footer, and
+%% reference-format box, because this report is not an ACM publication.
+\documentclass[acmtog,nonacm]{acmart}
+
+\AtBeginDocument{%
+  \providecommand\BibTeX{{%
+    Bib\TeX}}}
+
+\citestyle{acmauthoryear}
+
+% The author names contain Vietnamese letters that pdfLaTeX cannot set in the
+% ACM fonts, so stop early with a clear message if the wrong engine is chosen.
+\ifPDFTeX
+  \PackageError{main}{Compile this file with XeLaTeX (Overleaf: Menu, Compiler, XeLaTeX)}{The author names need XeLaTeX.}
+\fi
+
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xurl}
+\newcommand{\fd}{\path}
+\newcolumntype{L}{>{\raggedright\arraybackslash}X}
+\input{numbers.tex}
+\makeatletter\newcommand{\tabin}[1]{\@@input #1 }\makeatother
+% allow slightly looser lines instead of lines running into the margin of the narrow columns
+\setlength{\emergencystretch}{1.5em}
+% tighter spacing around floats and captions (the class defaults stretch up to 23pt)
+\setlength{\textfloatsep}{10pt plus 3pt minus 2pt}
+\setlength{\dbltextfloatsep}{10pt plus 3pt minus 2pt}
+\setlength{\floatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dblfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{8pt plus 2pt minus 2pt}
+\AtBeginDocument{\captionsetup{skip=5pt}}
+% let a column end one line short of a widow or orphan rather than stretching the gaps around floats and headings
+\AtBeginDocument{\clubpenalty=300 \widowpenalty=300 \brokenpenalty=200 \setlength{\parskip}{0pt plus 1pt}}
+
+\setcounter{dbltopnumber}{2}
+\setcounter{topnumber}{3}
+\setcounter{totalnumber}{6}
+\begin{document}
+
+\title[Mortgage Credit Access and Pricing in 2024]{Mortgage Credit Access and Pricing in 2024: A Large-Scale HMDA Analysis Across Products, Regions, and Lenders}
+\subtitle{Big Data Analysis Final Project\\Instructor: Huan Vu, Faculty of DS\&AI, National Economics University}
+
+\author{\NoCaseChange{\normalfont\Large Group 9 \textbar{} 11230786 -- Bùi Quang Vinh \textbar{} 11230773 -- Đinh Hồng Sơn \textbar{} 11230739 -- Nguyễn Tiến Công}}
+
+\authorsaddresses{Author’s Contact Information: Group 9 \textbar{} 11230786 -- Bùi Quang Vinh \textbar{} 11230773 -- Đinh Hồng Sơn \textbar{} 11230739 -- Nguyễn Tiến Công.}
+\renewcommand{\shortauthors}{Group 9}
+
+\begin{abstract}
+Using all \nAll{} records of the 2024 HMDA One-Year file, we study how mortgage denials and pricing differ across products, places, and lenders, and how much of each difference comes from observable risk. We built the analysis twice, in Pandas and in PySpark, from one rules file; the two versions agree on all \eqTotal{} values we compared (largest relative difference $\eqMaxDiff\times10^{\eqMaxExp}$), a third implementation in SQL with the rules written out by hand reproduces them, and the official HMDA Data Browser gives the same record counts and loan totals. Five findings stand out. FHA applicants are denied \kgFHAgap{} points more often than conventional applicants, but the share risk explains depends on whose risk mix we use: at the FHA mix FHA is denied less, at the conventional mix more. Cash-out refinances are denied \kgCOgap{} points more often than purchases, nearly all of it among applicants with the same measured risk. Denials stay flat from a debt-to-income ratio of 30\% to 49\% and then jump at 50\%, by \jumpConvMain{} points for conventional loans. Risk adjustment narrows state differences by about a third, but most of the gap for low- and moderate-income tracts remains at the same measured risk. And lender effects on risk-adjusted denial vary about \twRatio{} times as much as metropolitan-area effects. In the performance experiment, Pandas hit our memory budget while loading a \oomRows{}-million-row table that Spark handled with \spMemOom{} GB. With data in memory, Spark was faster for a grouped aggregation from about 23 million rows; Pandas stayed faster on an iterative workload up to 46 million rows and tied at \lastRows{} million.
+\end{abstract}
+
+\keywords{HMDA, mortgage denial, rate spread, risk adjustment, Kitagawa decomposition, lender effects, Pandas, PySpark, scalability}
+
+\maketitle
+
+\section{Introduction and Problem Formulation}
+
+Lenders ration mortgage credit in two ways: by approving or denying, and by price. Raw gaps between groups of applicants are misleading because the groups carry different risks. An FHA applicant with a 45\% debt-to-income (DTI) ratio cannot simply be compared with a conventional applicant at 25\%. A borrower, lender, or regulator who sees a higher denial rate needs to know whether it comes from who applies or from how applicants with the same risk are treated.
+
+\textbf{Main question.} In 2024, how do denial rates and the pricing (rate spread) of originated loans vary across loan products, geographic areas, and lenders, and what share of these gaps is explained by differences in observable risk (DTI, combined loan-to-value, loan-to-income)?
+
+\begin{enumerate}[label=\textbf{SQ\arabic*.}, leftmargin=2.6em]
+\item \textbf{Products.} How do outcomes and denial rates differ across loan types and purposes?
+\item \textbf{Risk.} How are DTI, CLTV, and loan-to-income related to denial, denial reasons, and rate spreads, and how much of each SQ1 gap is composition rather than different treatment at equal risk?
+\item \textbf{Geography.} How do raw and risk-standardized denial rates vary across states, metropolitan areas (MSAs), and low- and moderate-income (LMI) tracts?
+\item \textbf{Lenders.} Net of sampling noise and of the overlap between lenders and markets, how much more do risk-standardized denial and pricing vary across lenders than across MSAs?
+\end{enumerate}
+
+Section~\ref{sec:findings} checks the four hypotheses of our proposal, on the FHA gap (H1), a DTI threshold (H2), lender versus MSA dispersion (H3), and the LMI gap (H4). The analysis is descriptive: we read no gap as causal, and none as evidence of discrimination.
+
+\section{Dataset Description and Data Quality}
+
+\textbf{Source and structure.} We use the 2024 One-Year National Loan-Level Dataset published by the FFIEC and CFPB \citep{ffiec_lar_fields, ffiec_static_faq}. It is a frozen file that includes a year of resubmissions; the 2024 Transmittal Sheet adds lender names and supervisory agencies. The CSV is 4.64 GB, with \nAll{} records and 99 fields; as Parquet it takes 0.61 GB. Each record is either an application or a purchased loan. There are \nApps{} applications (\fd{action_taken} 1--5), \nPurchased{} purchased loans (6), and \nPreapproval{} preapproval requests (7--8). The official HMDA Data Browser \citep{ffiec_databrowser} gives exactly our counts for \dbMatch{} values of \fd{action_taken}, and exactly our record counts and summed loan amounts (\$\dbLoanTrillion{} trillion in all) for all \dbSlices{} combinations of action taken with loan type, purpose, lien status, construction method, and state: an outside check that we read the whole file correctly. Across all decisioned applications, the raw denial rate is \rawDenialAll\%.
+
+\textbf{Quality assessment.} We profiled all 99 fields, counting each special code and the valid numbers (Appendix~\ref{app:supp}, Table~\ref{tab:profile}). Table~\ref{tab:dq} lists the problems that affect the analysis and how we handled each. Three matter most. Special codes carry meaning: \fd{NA} means not applicable or not relied on, \fd{Exempt}/\fd{1111} marks partially exempt lenders (\exemptN{} records for DTI), and \fd{8888}/\fd{9999} mark missing age. We never set them to zero. Missing values also depend on the outcome. DTI is missing for \dtiMissWithdrawn\% of withdrawn applications, \dtiMissDenied\% of denials, and \dtiMissOrig\% of originations, so we can only adjust for risk among decisioned applications, and a prediction model could learn the outcome from the missing pattern alone. Missing DTI also clusters: ten lenders hold \dtiTopTenMiss\% of it but \dtiTopTenDec\% of all decisions (Table~\ref{tab:datachecks}). Finally, \nDup{} records are identical on all 99 fields. With no loan identifier in the public file, they may be different applications, so we count and keep them; only \dupUsable{} remain in the usable sample.
+
+\begin{table*}[t]
+\caption{Data quality issues and handling (decisioned core sample unless stated).}\label{tab:dq}
+\small
+\begin{tabularx}{\textwidth}{p{0.33\textwidth}rL}
+\toprule
+Issue & Records & Handling \\
+\midrule
+DTI \fd{NA} / \fd{Exempt}, all records & \dtiNAall{} / \exemptN{} & Kept as codes; analyses needing risk use the usable sample \\
+DTI missing, decisioned & \nDTImiss{} & Excluded from risk-adjusted analyses; tested for leakage \\
+Income \fd{NA} / $\le 0$ / above \$10 million & \nIncNA{} / \nIncNeg{} / \nIncHigh{} & First two excluded from usable; last flagged only \\
+CLTV numeric but outside $(0, 250]$ & \nCLTVout{} & Excluded from usable \\
+Exact duplicates on all 99 fields, all records & \nDup{} & Counted, kept (no loan identifier) \\
+County code not 5 digits; tract income ratio 0 & \nCountyBad{}; \nTractZero{} & Treated as missing location \\
+Rate spread outside $[-8, 15]$, originations & \rsOut{} & Excluded from pricing; raw values kept \\
+No state, decisioned (usable) & \nNoStateDec{} (\nNoState) & Reported separately; of the decisioned, \noStatePurchase\% purchase, \drNoStateDec\% denied \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\section{Data Engineering and Preparation}
+
+\textbf{Storage.} A PyArrow script converts the CSV to Parquet, keeping every column as text (so no CSV reader can quietly turn \fd{NA} into a null) and adding a row identifier. On Kaggle the conversion takes \convSec{} s and at most \convPeak{} GiB of memory. Both pipelines start from this file and read the same versioned rules file (\fd{rules.yaml}, frozen at version 1.1), which fixes every filter, code mapping, band, and threshold. Each run also checks itself against verified counts in \fd{expected.yaml}. The prepared analytical table is the core sample (\nCore{} rows): the row identifier, nine raw fields kept as published (identifiers and codes), and typed derived fields (ratios, amounts, the DTI ordinal, and the outcome as doubles, sample flags as booleans, bands and labels as text). Spark writes this table as Parquet partitioned by \fd{state_code}. With 55 values, state is the key of the geographic summaries, so a state query reads only its own folder; county, with over 3,000 values, would produce many small files. Parquet reads only the columns a query needs, compresses well, and stores the schema. Pandas builds the same table in memory. A separate notebook keeps the Spark-written table as a downloadable output (\cleanRows{} rows, \cleanCols{} columns, \cleanParts{} state folders, \cleanMB{} MB) and compares it with the Pandas table row by row: all \cleanCmp{} shared columns agree on every row.
+
+\textbf{Samples.} The core sample keeps first-lien, closed-end, non-business, non-reverse applications for owner-occupied, site-built homes with 1--4 units: \nAll{} $\to$ \nApps{} applications $\to$ \nFirstLien{} first lien $\to$ \nClosedEnd{} closed-end (excluding \nOpenEndExempt{} records whose open-end flag is exempt; see below) $\to$ \nNonBusiness{} non-business $\to$ \nNonReverse{} non-reverse $\to$ \nSiteBuilt{} site-built with 1--4 units $\to$ \nCore{} principal residence (Appendix Table~\ref{tab:waterfall}). We drop second homes and investment properties (\nNonPrincipal{} applications) because at that step they make up \occConv\% of conventional applications but at most \occGovMax\% of FHA, VA, and USDA applications; occupancy would otherwise confound the product comparison. The denial rate is $n_3/(n_1+n_2+n_3)$ over the \nDecisioned{} decisioned applications. Of these, \nUsable{} (\shareUsable\%) have valid DTI, CLTV, and income; we call them the \emph{usable} sample. The \nExcluded{} decisioned applications we leave out are denied at \drExcluded\%, compared with \baseRate\% in the usable sample, so risk-adjusted results describe complete applications only. Our proposal planned a check that adds back the records with an exempt open-end flag. It changes almost nothing: only \oeAddBusiness{} of the \nOpenEndExempt{} pass the next filter (business purpose), \oeAddCore{} reach the core sample and \oeAddUsable{} the usable sample, and none of the \oeNStats{} key results we tracked moves by more than $\oeMaxAbs\times10^{\oeMaxAbsExp}$ (Appendix~\ref{app:checks}, Table~\ref{tab:openend}). For pricing we use \nPricing{} originations with a valid rate spread and compare spreads only within a loan type, because FHA APRs include the upfront insurance premium. We use the rate spread rather than the interest rate because it is measured against the average prime offer rate on the day the rate was set, which removes market-rate movements during the year.
+
+\textbf{Features.} The file reports DTI as single values for 36--49 and as ranges elsewhere; we map it to a 19-level ordinal and into six bands ($<$30, 30--35, 36--42, 43--49, 50--60, $>$60), without inventing midpoints for the ranges. CLTV gets five bands ($\le$80, 80--90, 90--95, 95--100, $>$100\%), and loan-to-income (loan amount$/(1000\times$income)) is split into tertiles. Crossing the three gives 90 fixed \emph{risk cells}. The smallest holds \minCellN{} usable applications, and every cell has at least \minFHAcell{} FHA applications. An application's expected denial probability is the national denial rate in its risk cell, crossed with loan type and purpose (\nExtCells{} cells; the \fallbackShare\% of applications in cells with fewer than 30 cases use the plain risk-cell rate instead). We compute these rates on the whole usable sample, so they include the applications of the lender or area being judged; the largest lender alone holds \topLenderShare\% of them. This pulls large units toward $O/E=1$, so measured dispersion is, if anything, too low. LMI tracts are those whose income is below 80\% of the area median. Appendix~\ref{app:rules} lists every coding rule.
+
+\textbf{Tests.} A \fd{pytest} suite of \nTests{} tests checks the rules file, recomputes headline numbers from the saved results, and confirms that the comparison script catches planted errors (Appendix~\ref{app:repro}).
+
+\section{Descriptive and Diagnostic Analysis}\label{sec:findings}
+
+Table~\ref{tab:glance} summarizes the answers; the subsections give the evidence.
+
+\begin{table}[t]
+\caption{The four sub-questions at a glance; details in Sections~\ref{sec:sqone}--\ref{sec:sqfour}.}\label{tab:glance}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{@{}lX@{}}
+\toprule
+& Main finding \\
+\midrule
+SQ1 & FHA is denied more often than conventional (\drFHA\% against \drConv\%), but purpose matters more: \drPurchase\% of purchase and \drCashout\% of cash-out applications are denied. \\
+SQ2 & Risk mix explains \kgFHAcompShare\% of the FHA gap on average but not its shape; the cash-out gap lies almost entirely within risk cells (\kgCOrate{} of \kgCOgap{} points). Denial is flat from 30\% to 49\% DTI and jumps at 50\% (\jumpConvMain{} points for conventional loans). \\
+SQ3 & Risk adjustment narrows state differences (SD \sdStateRaw{} $\to$ \sdStateStd{} points); the LMI gap (\kgLMIgap{} points) lies mostly within risk cells. \\
+SQ4 & Lenders vary about \twRatio{} times as much as MSAs (signal SD \twLenderSD{} against \twMSASD{} points; $\tau$ = \tauLender{} against \tauMSA). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Products and Outcomes (SQ1)}\label{sec:sqone}
+
+Table~\ref{tab:products} and Figure~\ref{fig:products}a show outcomes by product. FHA applications are denied at \drFHA\%, against \drConv\% for conventional ones. The purpose of the loan matters even more than its type: \drPurchase\% of purchase applications are denied, \drCashout\% of cash-out refinances, and over 40\% of home-improvement and other loans. Originated FHA loans are smaller and carry higher spreads than conventional loans, while VA spreads are negative, as one would expect for a government-guaranteed product. Raw denial rates across products therefore mostly compare purposes and applicant pools; they become informative only at equal risk (Section~\ref{sec:sqtwo}), and may simply reflect who chooses each product rather than how lenders judge applications.
+
+\textbf{Distributions.} Figure~\ref{fig:products}b--d and Appendix Table~\ref{tab:dist} describe the main financial variables; each statistic was computed in both Pandas and PySpark, and all \dEqValues{} values agree. Loan amounts are right-skewed: the median originated loan is \$\dLoanMed{},000, the mean \$\dLoanMean{},000, and the middle 80\% runs from \$\dLoanPten{},000 to \$\dLoanPninety{},000. Income is more skewed still (median \$\dIncMed{},000, mean \$\dIncMean{},000), so we use medians and ratios rather than means. FHA (median \dIrMedFHA\%) and VA (\dIrMedVA\%) rates sit below conventional ones (\dIrMedConv\%), yet FHA spreads are the highest (Table~\ref{tab:products}), because the APR behind the spread includes mortgage insurance. Loan size rises with income (Spearman $\rho=\dRho$, \dRhoMin--\dRhoMax{} within loan types) but less than proportionally: the median loan grows from \$\dBandLoanLow{},000 for incomes below \$50,000 to \$\dBandLoanHigh{},000 above \$300,000, while the median loan-to-income ratio falls from \dBandLtiLow{} to \dBandLtiHigh, so lower-income borrowers take on more debt relative to income. Principal and interest take a median \dPtiMed\% of monthly income (conventional \dPtiMedConv\%, FHA \dPtiMedFHA\%, VA \dPtiMedVA\%), and loan costs a median \dCostMed\% of the loan amount, \dCostMedFHA\% for FHA, partly because its upfront insurance premium counts as a loan cost.
+
+\begin{table*}[t]
+\caption{Outcomes, loan size, and pricing by loan type, core sample. Spreads in percentage points over the average prime offer rate.}\label{tab:products}
+\small
+\begin{tabular}{lrrrrrrrr}
+\toprule
+& & \multicolumn{2}{c}{Share of applications (\%)} & & & Median loan & \multicolumn{2}{c}{Rate spread} \\
+\cmidrule(lr){3-4}\cmidrule(lr){8-9}
+Loan type & Applications & Originated & Withdrawn, incomplete & Decisioned & Denied (\%) & (\$000) & Mean & Median \\
+\midrule
+\tabin{tables/products.tex}
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_products.pdf}
+\caption{Outcomes and distributions by loan type, core sample. (a) Denial rate by purpose: FHA is denied more than conventional for every purpose, but the purpose gaps are larger. (b) Loan amount of originated loans: box from the 25th to the 75th percentile, whiskers from the 5th to the 95th, diamond for the mean. (c) Interest rate of originated loans in bins of 1/4 point, as a share of each type. (d) Median loan amount by applicant income, with the Spearman correlation of loan amount and income. Panels (b)--(d) were computed in both Pandas and PySpark (Appendix Table~\ref{tab:dist}). USDA (\nUSDAdec{} decisioned, almost all purchases) is omitted from (a), (c), and (d).}\label{fig:products}
+\end{figure*}
+
+
+\subsection{Risk and the Composition of Gaps (SQ2)}\label{sec:sqtwo}
+
+\textbf{Denial and DTI (H2).} Figure~\ref{fig:dti} shows that denial stays flat, between \drDTImidMin\% and \drDTImidMax\%, at every DTI value from 30\% to 49\%. It then climbs to \drDTIfiftySixty\% at 50--60\% and \drDTIoverSixty\% above 60\%. To test for a jump, we compare the change between neighbouring DTI values with the average step inside 36--49 (Appendix Table~\ref{tab:jump}). For conventional loans, denial rises from \drConvFortynine\% at DTI 49 to \drConvFiftySixty\% at 50--60, an excess of \jumpConvMain{} points (95\% CI \jumpConvMainLo--\jumpConvMainHi). The placebo cuts at 40 and 47 are not significant for conventional loans.
+
+Two caveats apply. The 50--60 value is one bin covering eleven DTI values, so the main step compares a single value with a bin average; it is not a regression discontinuity estimate. And with samples this large, even tiny steps come out significant (for FHA, \jumpFHAFortyfive{} points at 45), so our conclusion rests on the size of the step, about 65 points against less than 1, and not on its p-value. Applications also bunch at exactly 49, with \bunchConv{} times the average count at 44--48. FHA and VA show only small jumps at 50 (\jumpFHAMain{} and \jumpVAMain{} points).
+
+The limit that binds conventional loans in 2024 is thus 50\%, the cap in the GSEs' automated underwriting \citep{fanniemae_dti}. Applicants or loan officers seem to shape applications so that they land just under 50\%. Other readings exist: lenders report DTI after underwriting, so some bunching may come from recalculation rather than from borrowers. And applications above 50\% may be steered to FHA instead of being denied. The heatmap supports this: at DTI 50--60 and CLTV 95--100, where \fhaHighDTIcltvHundred\% of applications are FHA, denial is only \drHighDTIcltvHundred\% (Figure~\ref{fig:heatmap}, Appendix~\ref{app:supp}).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig_dti.pdf}
+\caption{Denial rate by debt-to-income ratio, usable decisioned applications. (a) All 19 reported values; (b) single values 36--49 and the 50--60 bin by loan type (log scale). Dashed line: the cut between 49 and 50--60.}\label{fig:dti}
+\end{figure*}
+
+\textbf{Low DTI is not low risk.} Applications with DTI below 20\% are denied at \drDTIlowTwenty\%, more than the \drDTItwentyThirty\% at 20--30\%. These applicants earn more (median income \$\lowDTIincome{}k against \$\midDTIincome{}k), have lower CLTV (median \lowDTIcltv\%), and more often refinance (\lowDTInonPurchase\% of their applications are not purchases, against \midDTInonPurchase\%), yet credit history is cited in \lowDTIcredit\% of their denials, against \midDTIcredit\% at 20--30\%. Low DTI therefore marks a different group of applicants rather than a safer one. CLTV shows the same U shape: denial is \drCLTVlow\% at CLTV $\le$80\%, where cash-out refinancing is concentrated (\convCashoutLeEighty\% of conventional cash-out originations), \drCLTVmid\% at 90--95\%, and \drCLTVhigh\% above 100\%.
+
+\textbf{Decomposition.} Figure~\ref{fig:kitagawa} uses a Kitagawa decomposition \citep{kitagawa1955} over the 90 risk cells to split each gap into a composition part (the groups have different risk mixes) and a rate part (they are denied at different rates at the same risk), using the average of the two groups' weights. We also show the rate part at each group's own mix, since the explained share depends on that choice. These gaps are measured on the usable sample, so they differ from those in Section~\ref{sec:sqone}, which use all decisioned applications (\gapFHAdecisioned{} points for FHA versus conventional and \gapCOdecisioned{} for cash-out versus purchase).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig_kitagawa.pdf}
+\caption{Kitagawa decomposition of denial gaps over the 90 risk cells (group A minus group B). (a) Composition and rate parts with averaged weights; the tick marks the total gap. (b) The rate part evaluated at each group's own risk mix. Values in Appendix Table~\ref{tab:kitagawa}.}\label{fig:kitagawa}
+\end{figure}
+
+\emph{FHA versus conventional (H1).} With averaged weights, \kgFHAcompShare\% of the \kgFHAgap{}-point gap is composition. On its own, that share means little. The rate gap is \kgFHAatFHA{} points at the FHA mix but \kgFHAatConv{} at the conventional mix, and the gaps inside single cells range from \kgFHAmin{} to \kgFHAmax{} points (FHA is denied more in \kgFHAhigher{} cells and less in \kgFHAlower). FHA approves more often in the high-DTI, high-CLTV cells it was designed for, and denies more often where conventional borrowers are concentrated. This fits applicants in those cells choosing FHA because of weaker credit, which HMDA does not record. Two caveats apply. The cells do not account for loan purpose, and cash-out refinancing makes up \coShareFHA\% of FHA decisions but only \coShareConv\% of conventional ones, so part of the rate component may reflect purpose. The most extreme cell gaps also come from small cells (the smallest holds \minFHAcell{} FHA applications). \emph{Cash-out versus purchase.} Here the \kgCOgap{}-point gap is almost all rate (\kgCOrate{} points), and cash-out applications are denied more in \kgCOhigher{} of the 90 cells. Credit history is cited in \creditCashout\% of cash-out denials but only \creditPurchase\% of purchase denials, where DTI is the most common reason (\dtiReasonPurchase\%). Lenders seem to see pulling equity out of a home as riskier, even when the measured ratios are the same.
+
+\textbf{Pricing.} Among conventional loans, cash-out loans pay \psCOconvGap{} points more in spread than purchases, and all of it is within risk cells (rate part \psCOconvRate{}; purchase coverage \psCOconvCov\%). Dropping spreads above 5 points leaves the gap at \psCOconvGapFive. For VA loans the within-cell gap is larger (\psCOvaRate{} points), and composition partly offsets it (\psCOvaComp). Only \fhaCashoutGtEighty\% of FHA cash-out loans have CLTV above 80\%, so they share cells with just \psCOfhaCov\% of FHA purchases, too few for us to interpret that decomposition.
+
+\subsection{Geography (SQ3)}
+
+Adjusting for risk changes less across states than across products. The standard deviation of state denial rates falls from \sdStateRaw{} to \sdStateStd{} points after standardization, and the between-state variance of $O/E$, net of binomial noise, gives $\tau=\tauState$ across \nStates{} jurisdictions (the 50 states and DC). Ratios range from \stMinOE{} in \stMinName{} to \stMaxOE{} in \stMaxName{} (Figure~\ref{fig:funnel}a); the highest cluster in the Gulf and Southeast states and the lowest in the northern Plains, the upper Midwest, and the Northwest. Among the \nMSA{} MSAs with at least 1,000 usable applications, $\tau=\tauMSA$, and \msaOutside\% fall outside the 95\% funnel limits \citep[Figure~\ref{fig:funnel}c;][]{spiegelhalter2005}. LMI tracts (H4) are denied at \drLMI\%, against \drNonLMI\% elsewhere. Of the \kgLMIgap{}-point gap, \kgLMIrate{} points remain within risk cells (LMI tracts are denied more in \kgLMIhigher{} of 90 cells), and a within-cell gap of \lmiTypeMin{} to \lmiTypeMax{} points remains inside conventional, FHA, and VA loans taken separately. Loans originated in LMI tracts are also smaller (median \$\loanLMI{} versus \$\loanNonLMI). Puerto Rico ($O/E=\oePR$) and the \nNoState{} usable applications without a state ($O/E=\oeNoState$) are kept out of the state comparison; of the \nNoStateDec{} decisioned ones, \noStateNoTract{} also lack a tract, so they are records missing a location rather than a region.
+
+About a third of the spread in raw state denial rates disappears once applicants are compared at equal measured risk, so ranking places by their raw denial rates says little about lending standards. The remaining LMI gap is not proof of different treatment either. Credit scores, which HMDA leaves out, may differ between LMI and other tracts, and our risk cells only use three ratios.
+
+\subsection{Lenders (SQ4)}\label{sec:sqfour}
+
+The \nLenderEightTwelve{} lenders with at least 500 decisioned applications account for \lenderShare\% of all decisions, and \nLender{} of them also have at least 80\% usable applications. Their $O/E$ ratios are much more spread out than those of MSAs (H3; Figure~\ref{fig:funnel}b,~c): $\tau=\tauLender$ against \tauMSA, and \lenderOutside\% of lenders fall outside the 95\% limits (\lenderOutsideHigh\% outside 99.8\%). The distribution is skewed. The median lender has $O/E=\lenderMedianOE$, there is a long upper tail above 2, and \nZeroDen{} lenders denied nobody at all. Most lenders sit below 1 because the expected rate is weighted by applications and so driven by large lenders; this inflates the share outside a funnel centred on 1 but not $\tau$, which measures spread around the mean. Weighted by applications, $\tau$ is \tauLenderW{} for lenders and \tauMSAW{} for MSAs. Median $O/E$ is \agHUD{} for the \nHUD{} lenders supervised through HUD (independent mortgage companies) and \agCFPB{} for the large banks supervised by the CFPB.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig_funnel.pdf}
+\caption{Observed to expected denials. (a) States and DC, risk-standardized ratio $O/E$ on a tile map (each square one jurisdiction). (b, c) Funnel plots for lenders and MSAs; limits use the median ratio of binomial variance to $E$. One lender with $O/E>3.2$ is not drawn.}\label{fig:funnel}
+\end{figure*}
+
+Since an MSA's ratio pools many lenders, we also fit additive lender and MSA effects on residual denial (denied minus expected). This is an AKM-type design \citep{akm1999}, estimated on the connected set of \twLenders{} lenders, \twMSA{} MSAs, and \twRecords{} applications; the median lender is active in \twMedianMSA{} MSAs. To get the signal variance, we estimate the effects on two random halves of each lender--MSA cell and take their covariance, which removes noise and limited-mobility bias \citep{andrews2008} (Appendix~\ref{app:lenders}). The signal standard deviation of lender effects is \twLenderSD{} points, against \twMSASD{} for MSAs, a ratio of \twRatio{} (about \twVarRatio{} in variance). The ratio result is also robust: $\tau$ is \tauLenderConv{} within conventional loans and \tauLenderFHA{} within FHA (rank correlations with the main ratio of \rhoConv{} and \rhoFHA), it stays between \tauSensMin{} and \tauSensMax{} under other cell, lender-size, and usable-share thresholds (Table~\ref{tab:sens}), and rankings by raw denial barely move when withdrawn and incomplete applications enter the denominator ($\rho=\rhoDef$). Pricing tells the same story: the spread $\tau$ is \spreadTauLender{} points across \nSpreadLender{} lenders, against \spreadTauMSA{} across MSAs. How concentrated lending is in an MSA (median HHI \hhiMedian, 10th--90th percentile \hhiPten--\hhiPninety) has only a weak link with its denial ratio ($\rho=\rhoHHI$).
+
+For a borrower, this means risk-adjusted denial varies about four times as much between lenders as between metropolitan areas, measured in standard deviations. For a supervisor, lender outliers, not regional ones, are where review pays off. Still, lenders attract applicants with different credit profiles, and they differ in how many weak applications they discourage before a formal decision, so the lender variance is an upper bound on real differences in credit policy.
+
+\section{Pandas Implementation}
+
+The Pandas notebook reads the Parquet file in batches of 200,000 rows with PyArrow, profiles every field with vectorized string operations, counts exact duplicates through a 64-bit hash of each row, and keeps only the 19 raw columns the analysis uses. Features are built with \fd{np.select} and lookups taken from the rules file. A missing state is already the text \fd{NA} in our Parquet copy, so it forms its own group, just as it does in Spark. The two-way model alternates lender and MSA means using \fd{numpy.bincount}, and the prediction step uses scikit-learn. On a Kaggle CPU session (4 cores, 30 GiB) the whole notebook takes \rtPandas{} minutes.
+
+\section{PySpark Implementation}
+
+The PySpark notebook runs Spark 4.0.4 in local mode on all four cores, with driver memory set to 60\% of the memory free at start; starting the session takes \sparkInitMain{} s. It reads the same Parquet file and builds the field profile in a single aggregation of 693 conditional counts. Cleaning uses \fd{filter}, \fd{withColumn}, and \fd{when}, and the descriptive and decomposition tables use \fd{groupBy}/\fd{agg}. The Transmittal Sheet and the cell rates are attached with broadcast \fd{join}s. Window functions rank lenders within each agency and split each lender--MSA cell into halves with \fd{row_number}, ordered by a fixed hash and then the row identifier. We find the connected set with label propagation and cut the lineage with \fd{localCheckpoint} after each iteration of the two-way model; without it, the query plan grows with every iteration. Medians use the exact \fd{percentile}. Logistic regression is refit in MLlib on the same lender folds (Section~\ref{sec:pred} compares the two fits). The notebook takes \rtSpark{} minutes on the same machine.
+
+\section{Correctness Comparison Between Pandas and Spark}\label{sec:correct}
+
+A separate script compares six required outputs, the full field profile, and every key number that both notebooks write. Counts must match exactly, means and rates within a relative tolerance of $10^{-9}$, and the results of the iterative two-way model within $10^{-6}$. Table~\ref{tab:eqsummary} summarizes the comparison, and Table~\ref{tab:eqvalues} sets one value from each required output from both engines side by side.
+
+\begin{table}[t]
+\caption{All comparisons. Exact agreement is required for counts; floating-point results within the stated tolerance.}\label{tab:eqsummary}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{Lrrc}
+\toprule
+Output & Values & Max.\ rel.\ diff. & Agree \\
+\midrule
+\tabin{tables/eq_summary.tex}
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{table}[t]
+\caption{One value from each required output (numbered as in Table~\ref{tab:eqsummary}) and one key number, from each engine. None differs.}\label{tab:eqvalues}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\columnwidth}{Lrrc}
+\toprule
+Quantity & Pandas & PySpark & Agree \\
+\midrule
+\tabin{tables/eq_values.tex}
+\bottomrule
+\end{tabularx}
+\end{table}
+
+All \eqTotal{} values agree, as do the \dEqValues{} distribution statistics of Section~\ref{sec:sqone} (largest relative difference $\dEqMax\times10^{\dEqMaxExp}$). The largest difference among the main values, $\eqMaxDiff\times10^{\eqMaxExp}$, is in the national $O/E$ of the five-band DTI sensitivity check, whose denominator adds up expected probabilities over the whole usable sample, and it comes from the order in which floating-point numbers are summed. The two-way results differ by less than $10^{-15}$. Spark's \fd{percentile_approx} misses the exact median by up to \approxErr\% (\approxAbs{} points of rate spread), which is why we report exact medians.
+
+\textbf{Differences removed by design}, in the code rather than by adjusting results:
+\begin{itemize}[leftmargin=1.1em,itemsep=0pt,topsep=2pt,parsep=0pt]
+\item Pandas drops missing group keys by default while Spark keeps them, so both code them as \fd{NA}.
+\item Every window ordering ends with a unique key (the row or lender identifier), so ties are broken the same way.
+\item Both engines read text from Parquet, so a CSV reader never turns \fd{NA} into a null.
+\end{itemize}
+
+\textbf{Beyond agreement between the two engines.} Both notebooks read the same rules file, so a wrong rule would be copied into both and they would still agree. We therefore wrote a third implementation in DuckDB SQL that does not read the rules file: every filter, code mapping, band edge, and the 30-case fallback are written out by hand. It reproduces all \indValues{} values we compared with Pandas (\indQuantities{} groups: sample sizes, outcomes, loan amounts, and spreads by type, the 19 DTI rates, denial by state, and $O$, $E$, and $O/E$ for every state and lender), with a largest relative difference of $\indMaxDiff\times10^{\indMaxExp}$. The Data Browser comparison of Section~2 checks the reading of the raw file against the FFIEC's own aggregates. Appendix Table~\ref{tab:verify} sums up the three checks. Together they show that the file is read and the rules are applied as written. Whether a rule is a good choice is a judgment, which we test by varying it (Table~\ref{tab:sens} and Appendix~\ref{app:checks}).
+
+\begin{table*}[t]
+\caption{Median time (s) of five runs, excluding Spark session start (\initMin--\initMax{} s) and cache building; definitions of \emph{in memory} and \emph{from disk} in the text. Speedup $=T_\text{Pandas}/T_\text{Spark}$. Peak memory is per process over all workloads. Stopped: Pandas reached the \budget{} GB budget while loading the table.}\label{tab:perf}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrlrrrlrrr}
+\toprule
+& & \multicolumn{4}{c}{In memory} & \multicolumn{4}{c}{From disk} & \multicolumn{2}{c}{Peak memory (GB)} \\
+\cmidrule(lr){3-6}\cmidrule(lr){7-10}\cmidrule(lr){11-12}
+Size & Rows (M) & Pandas & Spark & Faster & Speedup & Pandas & Spark & Faster & Speedup & Pandas & Spark \\
+\midrule
+\tabin{tables/perf_main.tex}
+\bottomrule
+\multicolumn{12}{l}{$^{a}$ Reached while loading the table, where the process was stopped at the budget.}
+\end{tabular}
+\end{table*}
+
+\section{Performance and Scalability Experiment}
+
+\textbf{Data.} As the instructor advised, we use replicated data only for this benchmark. The input is a 15-column table of the cleaned core sample, so ``100\%'' means its \nCore{} rows, not the whole file; the full file of \nAll{} records is only used in W0. We sample it at 10, 25, and 50\% using a hash of the row identifier, and replicate it 2, 4, and 8 times with shifted identifiers. Pandas still coped at 8$\times$, so we kept doubling until its run was stopped, at 32$\times$. Replication adds rows but not lenders or counties, so grouping may get cheaper relative to genuinely new data of the same size.
+
+\textbf{Workloads.}
+\begin{itemize}[leftmargin=2.2em,itemsep=0pt,topsep=2pt,parsep=0pt]
+\item[(W0)] Reading the original \wzCsvGb{} GB CSV with all 99 fields. Pandas loads it into memory in three ways (the C and PyArrow parsers with every field as a Python string, and the PyArrow parser with Arrow-backed types it infers itself); Spark, with column pruning turned off, splits every row into fields and counts the rows without keeping them.
+\item[(W1)] Denial rate and mean loan amount by loan type $\times$ purpose.
+\item[(W2)] Denial rate for each valid county.
+\item[(W3)] A broadcast join with the Transmittal Sheet, lender $O/E$, ranking within agency, and ten iterations of the two-way model.
+\end{itemize}
+\textbf{Setup.} Each engine and size runs in its own process on the same Kaggle machine (4 CPUs, \ramTotal{} GB RAM, Linux, Python 3.13, Pandas 2.3.3, PyArrow 23.0.1, PySpark 4.0.4 in local mode on all four cores). We sample the memory of the whole process tree, Spark's JVM included, every 0.2 s and stop a run at \budget{} GB, a budget we set at 90\% of RAM; ``stopped'' in the tables means this stop, not a crash.
+
+\textbf{Timing.} Every figure is the median of five runs after one warm-up. Pandas times are given \emph{warm}, with the data already in memory, and \emph{cold}, as the median time to read the 15-column table plus the median warm time. Spark times are given without a cache, reading and computing in one action, and on a cached table, with session start and cache building timed separately for each size. \emph{In memory} (Pandas warm against Spark cached) isolates the computation. \emph{From disk} (Pandas cold against Spark without cache) includes the read, but it is not quite fair, because Pandas reads all 15 columns while Spark reads only the four or five a query needs. Each Pandas workload selects just the columns it uses before grouping, as Spark's optimizer does. Repeated Pandas runs vary by about \spreadPandas\% of the median and uncached Spark runs by \spreadSparkLo--\spreadSparkHi\%, so small differences should be read as ties. At 100\% the two engines give the same W1 and W2 results, and W3 results that agree within $\perfEqThree$.
+
+\textbf{(1) Which is faster?} It depends on size, workload, and what we count (Table~\ref{tab:perf}; plotted in Appendix Figure~\ref{fig:perf}). \emph{In memory}, Pandas is faster on the grouped aggregation W1 up to 2$\times$ (11.6 million rows), the two tie at 100\% (\memWOneFullPd{} versus \memWOneFullSp{} s), and Spark wins from 4$\times$, by \memWOneSixteen{} times at 16$\times$. On the iterative W3, Pandas is faster up to 8$\times$ (46.2 million rows), by \memWThreeEightInv{} times there, and the two tie at 16$\times$ (\memWThreeSixPd{} versus \memWThreeSixSp{} s). \emph{From disk}, Spark wins W1 from 50\% (2.9 million rows) and is \spWOneSixteen{} times faster at 16$\times$. But reading the table is \loadShareSixteen\% of the Pandas time there, so this overstates Spark's computing advantage. On W3, Pandas is faster up to 2$\times$ and Spark from 4$\times$, by \spWThreeSixteen{} times at 16$\times$.
+
+\textbf{(2) Does the ratio change with volume?} Yes, the speedup grows with rows everywhere: in memory it rises from \memWOneTen{} at 10\% to \memWOneSixteen{} at 16$\times$ for W1, and from \memWThreeTen{} to \memWThreeSixteen{} for W3. Pandas time grows in line with the rows, whereas Spark has a floor of roughly 0.1 to 0.6 s for W1 and 3 to 5 s for W3, which matters less as the data grow.
+
+\textbf{(3) Spark overheads.} Starting a session takes \initMin--\initMax{} s, longer than any Pandas run, warm or cold, up to 2$\times$. Each W3 iteration also launches Spark jobs on small tables, a fixed cost that explains why W3 needs far more data than W1 before Spark catches up.
+
+\textbf{(4) Caching did not pay off at larger sizes.} From 4$\times$ up, cached runs of all three workloads were slower than uncached ones. The cache fitted in memory with nothing on disk, so the cost lies in scanning Spark's in-memory format rather than in memory pressure (Appendix~\ref{app:checks}, Table~\ref{tab:cache}).
+
+\textbf{(5) Memory.} Pandas needs about \pdPerMillion{} GB more for every million rows, from \pdMemFull{} GB at 100\% to \pdMemSixteen{} GB at 16$\times$ (\lastRows{} million rows), where it still completed all three workloads. At 32$\times$ (\oomRows{} million rows) it hit the budget after \oomSecs{} s, while still reading the first copy of the table, so we have no Pandas times for that size. Spark ran every workload there with a peak of \spMemOom{} GB. Reading the full CSV with every field as a Python string went over the budget with both the C and the PyArrow parser. With Arrow-backed types, Pandas read it in \wzArrowTime{} s with a peak of \wzArrowPeak{} GB, against \wzSparkTime{} s and \wzSparkPeak{} GB for Spark, which does not keep the rows. The in-memory representation, not just the row count, decides whether a file fits. At small sizes Spark uses more memory than Pandas (\spMemTen{} versus \pdMemTen{} GB at 10\%), because the JVM reserves its heap up front.
+
+\textbf{(6) When is Spark the better choice?} When a table gets close to the memory limit, and, on these four cores, for grouped aggregations from about 3 million rows when the data come from disk, or about 23 million rows when they are already in memory. For iterative work on data that fit in memory, Pandas was faster up to 46 million rows and tied at \lastRows{} million; there Spark's edge is that it keeps going past the memory limit. Pandas can only hold the raw CSV with Arrow-backed types, and then needs \wzMemRatio{} times Spark's peak memory. For interactive work on the 4.1-million-row usable sample, Pandas is simpler and quite fast enough.
+
+\section{Optional Predictive Analysis}\label{sec:pred}
+
+\textbf{Target and use.} We predict denial among usable decisioned applications (base rate \baseRate\%). Its only use is as an alternative expected value in $O/E$, to test whether lender rankings depend on the coarse risk cells.
+
+\textbf{Inputs.} The risk-cell inputs: DTI ordinal, CLTV, loan-to-income, loan amount, income, loan type, and purpose. DTI and CLTV are the values the lender relied on, fixed during underwriting rather than when the application was submitted. We leave out post-decision fields (denial reasons, interest rate, costs, purchaser), race, ethnicity, sex, and age, and the lender and location identifiers that $O/E$ evaluates.
+
+\textbf{Models.} Logistic regression is the transparent baseline. We add histogram gradient boosting because denial does not move in one direction with the inputs (it is higher below 20\% DTI than at 20--30\%, and jumps at 50\%), and the inputs interact, which trees capture without hand-made terms. The proposal planned both models in MLlib; we fit them in scikit-learn and refit only logistic regression in MLlib as a cross-library check (Section~6), since boosted trees from different libraries are not expected to agree. On identical folds the two logistic regressions correlate at \corrMLlib; of the \nDiffMLlib{} predictions that differ by more than 0.05, \nDiffMLlibNA{} belong to the \nPurposeNA{} applications with purpose ``not applicable'', where scikit-learn's weak L2 penalty bounds a coefficient that unpenalized MLlib lets drift (elsewhere the difference is at most \maxDiffMLlibOther). Two rank correlations that Spark derives from the Pandas predictions are left out of the \nKeyNumbers{} key numbers of Table~\ref{tab:eqsummary}, as they are not independent.
+
+\textbf{Leakage.} Missing values depend on the outcome (loan term is missing in \missTermDen\% of denials and \missTermApp\% of approvals, DTI in \missDTIDen\% versus \missDTIApp\%), so the model uses only complete cases and imputes nothing.
+
+\textbf{Procedure.} We assign five folds by a hash of the lender identifier, so no lender is in both training and test data; all metrics are out of fold.
+
+\begin{table}[t]
+\caption{Out-of-fold performance on \nUsable{} applications, lender-grouped five-fold split. CITL: calibration in the large (mean predicted minus observed); slope: calibration slope.}\label{tab:pred}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrrr}
+\toprule
+Model & ROC-AUC & PR-AUC & Brier & CITL & Slope \\
+\midrule
+\tabin{tables/pred.tex}
+\bottomrule
+\end{tabular}
+\end{table}
+
+Using either model instead of the cell-based expectation leaves lender rankings almost unchanged (Spearman $\rho=\rhoPredLR$ and \rhoPredGB), so the lender dispersion in SQ4 does not come from coarse cells. Gradient boosting ranks applications better than logistic regression (ROC-AUC \aucGB{} versus \aucLR), and both are well calibrated on average, with slopes close to 1 (Appendix~\ref{app:supp}, Figure~\ref{fig:calibration}). The logistic model underpredicts in its lowest decile (\calLRlowPred\% predicted, \calLRlowObs\% observed). Within loan types, purposes, and DTI bands the mean prediction stays within \predMaxCITL{} points of the observed rate, but both models underpredict denial in LMI tracts (gradient boosting \predLMIgb\%, logistic \predLMIlr\%, observed \predLMIobs\%), because location is deliberately left out; this is the within-cell LMI gap of SQ3 seen from the model side. For the \predUnkN{} applications without a tract the shortfall is larger (\predUnkGB\% against \predUnkObs\%). \emph{Limitations.} Without credit scores the model captures only part of the risk, and income and loan size are correlated with protected characteristics, so the model is not fit for decisions about individual applicants.
+
+\section{Financial Interpretation and Limitations}
+
+\textbf{Borrowers.} Two levers matter: the lender, since risk-adjusted denial varies about four times as much between lenders as between markets, and the 50\% DTI threshold for conventional loans: at 50--60\%, conventional applications are denied at \drConvFiftySixty\% and FHA applications at \drFHAFiftySixty\%. At the median income of conventional applicants at DTI 49 (\$\incDTIfortynine{},000), one DTI point is about \$\dtiPointMonthly{} a month of debt payments, yet it separates a \drConvFortynine\% denial rate from the 50--60 band.
+
+\textbf{Lenders and analysts.} Comparing raw denial rates across products is misleading. Most of the FHA gap is a matter of mix, but what is left changes sign across the risk distribution, and cash-out refinancing carries a large denial and price premium at the same measured ratios: the \psCOconvGap-point spread premium on the median conventional cash-out loan of \$\loanCOconv{},000 is about \$\dollarCOconv{} a year in interest.
+
+\textbf{Policymakers.} In 2024 conventional denials jump only at the 50\% GSE cap, by \jumpConvMain{} points; below it they stay flat. The LMI gap sits mostly within risk cells, so credit-score data would be needed before drawing any conclusion about how applicants are treated.
+
+\textbf{Limitations.}
+\begin{enumerate}[label=(\roman*),leftmargin=1.8em,itemsep=0pt,topsep=2pt,parsep=0pt]
+\item \emph{Credit score}, the most important variable we do not have, differs systematically across products and tracts; FHA borrowers score about 60 points lower than GSE borrowers \citep{urban2026}. The rate components are therefore upper bounds on differences in treatment, and nothing here is evidence of discrimination.
+\item \emph{Self-selection.} Applicants select themselves, and many weak applications are withdrawn before any decision; withdrawn applications have no DTI, so we cannot adjust them for risk.
+\item \emph{Coarse cells.} The risk cells use only three ratios; the model check eases but does not remove this concern.
+\item \emph{Coverage.} The data cover one year and only lenders that report to HMDA, and partially exempt lenders do not report DTI.
+\item \emph{One machine.} Performance was measured on one 4-core machine in local mode; a cluster would change Spark's fixed costs but not Pandas' memory limit.
+\item \emph{Demographics.} We do not compare outcomes by race, ethnicity, sex, or age. These fields are partly filled in by observation or left blank, and without credit scores a demographic gap could not be separated from credit differences. The LMI comparison is geographic and carries the same caveat.
+\end{enumerate}
+
+\section{Conclusion}
+
+Across 4.1 million applications whose risk we can measure, observable risk explains most of the FHA--conventional denial gap on average but not its shape, explains almost none of the cash-out refinance gap, and reveals a sharp underwriting threshold at 50\% DTI. Adjusting for risk narrows state differences by about a third, while \kgLMIrate{} of the \kgLMIgap{} points of the LMI gap remain within risk cells. The lender, not the metropolitan area, is the main source of variation in risk-adjusted denial and pricing. Pandas and PySpark agree on every number we compared, and an independent SQL version and the FFIEC's own aggregates confirm them. Pandas hit our memory budget between \lastRows{} and \oomRows{} million rows; Spark paid off for grouped aggregations from about 3 million rows read from disk or 23 million in memory, while Pandas stayed faster on the iterative workload up to 46 million rows. Credit scores, absent from the public file, are needed before any remaining gap can be read as different treatment.
+
+\clearpage
+\setcounter{dbltopnumber}{4}
+\renewcommand{\dbltopfraction}{0.9}
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\dblfloatpagefraction}{0.3}
+\renewcommand{\floatpagefraction}{0.3}
+\makeatletter\setlength{\@dblfptop}{0pt}\setlength{\@dblfpsep}{10pt plus 6pt}\setlength{\@dblfpbot}{0pt plus 1fil}\makeatother
+
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\appendix
+
+\section{Variables and Coding Rules Verified in the 2024 File}\label{app:rules}
+
+Table~\ref{tab:rules} lists the fields used for each sub-question and every coding rule applied to them.
+
+\section{Supplementary Results}\label{app:supp}
+
+Figures~\ref{fig:heatmap}--\ref{fig:perf} and Tables~\ref{tab:sens}--\ref{tab:perfdetail} back the main text; the paragraphs below give the details summarized there.
+
+\textbf{Two-way model (Section~\ref{sec:sqfour}).}\label{app:lenders} The split-sample correction makes little difference here (lender effects have a standard deviation of \twLenderFullSD{} points before it), since only \twLeTwoShare\% of lenders work in two or fewer MSAs. We ran 40 alternating iterations, and the last one moved no effect by more than $\twLastChange$.
+
+
+
+
+
+\section{Additional Checks}\label{app:checks}
+
+Table~\ref{tab:datachecks} gives the further data checks of Sections~2 and~3, Table~\ref{tab:clean} describes the clean core table of Section~3, and Table~\ref{tab:openend} shows the open-end sensitivity run of Section~3, a full rerun of the Pandas notebook with the closed-end filter widened to keep exempt open-end flags. Table~\ref{tab:jump} gives the DTI jump test of Section~\ref{sec:sqtwo}, Table~\ref{tab:kitagawa} the values behind Figure~\ref{fig:kitagawa}, and Table~\ref{tab:dist} the summary statistics behind Figure~\ref{fig:products}b--d. Table~\ref{tab:cache} shows the cache diagnosis of Section~8, a rerun of W1 on the performance table with Spark's storage status read after each cache was built.
+
+\begin{table*}[p]
+\begin{minipage}[t]{0.47\textwidth}
+\caption{Clean core table kept as a notebook output; rows per state and column types are in \texttt{results/clean/}.}\label{tab:clean}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\linewidth}{Lr}
+\toprule
+Item & Value \\
+\midrule
+\tabin{tables/clean.tex}
+\bottomrule
+\end{tabularx}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.47\textwidth}
+\caption{Sensitivity to records whose open-end flag is exempt (gaps and jumps in percentage points).}\label{tab:openend}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\linewidth}{Lrr}
+\toprule
+Quantity & Main & With exempt flags \\
+\midrule
+\tabin{tables/open_end.tex}
+\bottomrule
+\end{tabularx}
+\end{minipage}
+\end{table*}
+
+\textbf{Cache diagnosis (Section~8).} Building the cache took \cbFull{} s at 100\% and \cbSixteen{} s at 16$\times$, and from 4$\times$ up the cached runs of all three workloads were slower than the uncached ones (Table~\ref{tab:perfdetail}). Memory is not the cause (Table~\ref{tab:cache}): at 16$\times$ the cache used \cdMemSixteen{} of \cdStorageMax{} GB of storage memory, with every partition cached and nothing on disk, and caching only W1's five columns did not help (\cdColsSixteen{} s against \cdNoCacheSixteen{} s from Parquet). The cost lies in scanning Spark's in-memory format; most likely the small Parquet file (\cdParquetSixteen{} GB at 16$\times$) stays in the operating system's file cache, so the uncached run hardly reads the disk either.
+
+\section{Reproducibility}\label{app:repro}
+
+\textbf{Tests.} A \fd{pytest} suite of \nTests{} tests guards the pipeline. It checks the rules file (bands without gaps, 19 DTI levels, 90 cells, real HMDA field names), recomputes headline numbers from the saved tables, plants errors in one engine's output to confirm that the comparison script catches them, and, in \nTestsSlow{} slower tests, runs Pandas, Spark, and the SQL check end to end on a synthetic file.
+
+Four Kaggle notebooks implement the project, one each for the Pandas pipeline, the PySpark pipeline, the performance experiment, and the equivalence check, all run on 15 November 2026; the executed notebooks, with every cell output, are in the repository's \fd{notebooks} folder. Five more notebooks, run on 16 November 2026 and kept in \fd{notebooks/extra}, carry out the work of Sections~3, 4.1, 7, 8, and~9 and Appendix~\ref{app:checks}: the DuckDB implementation, the Data Browser slices, and the subgroup calibration; the open-end sensitivity run; the cache diagnosis; the export of the clean core table; and the distributions of Figure~\ref{fig:products}b--d. A sixth, run on 24 November 2026, adds the data checks of Table~\ref{tab:datachecks}; it also reruns the CSV-to-Parquet conversion (\convSec{} s, at most \convPeak{} GiB of memory), whose output matches the Parquet file used everywhere (same rows, columns, and size in bytes). The LAR CSV we used has SHA-256 \texttt{\larShaA}\allowbreak\texttt{\larShaB}. The notebooks' small outputs are in \fd{results/}, and the \nTests{} tests in \fd{tests/} run against those files. Inputs are the original FFIEC files imported by URL (LAR CSV and Transmittal Sheet), the Parquet file that a conversion notebook writes from that CSV, and the configuration (\fd{rules.yaml} 1.1 and \fd{expected.yaml}), so no notebook needs Internet access. Each notebook checks its counts against \fd{expected.yaml} and writes every table and key number to \fd{results/}; the tables, figures, and run-dependent numbers in this report are written from those files by a script rather than typed by hand; the few sizes quoted in running text (file sizes, row counts in millions) are rounded from the same files.
+
+% Appendix floats: four float pages after the appendix text; LaTeX packs them in source order.
+% Tables are grouped in minipages so that each float page is filled.
+\begin{table*}[p]
+\caption{Variables and coding rules.}\label{tab:rules}
+\small
+\begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{0.13\textwidth}L}
+\toprule
+Item & Rule \\
+\midrule
+Variables & SQ1: \fd{action_taken}, \fd{loan_type}, \fd{loan_purpose}, \fd{lien_status}, \fd{open_end_line_of_credit}, \fd{occupancy_type}, \fd{loan_amount}. SQ2: \fd{debt_to_income_ratio}, \fd{combined_loan_to_value_ratio}, \fd{income}, \fd{denial_reason_1..4}, \fd{rate_spread}. SQ3: \fd{state_code}, \fd{derived_msa_md}, \fd{county_code}, \fd{tract_to_msa_income_percentage}. SQ4: \fd{lei}, \fd{derived_msa_md}; Transmittal Sheet \fd{respondent_name}, \fd{agency_code}. \\
+DTI & Values 36--49 stored as bare numbers, others as bins (\texttt{<20\%}, \texttt{20\%-<30\%}, \texttt{30\%-<36\%}, \texttt{50\%-60\%}, \texttt{>60\%}). 19-level ordinal ($<$20 $=1$, 20--30 $=2$, 30--36 $=3$, 36--49 $=4$--17, 50--60 $=18$, $>$60 $=19$), six bands ($<$30, 30--35, 36--42, 43--49, 50--60, $>$60); no midpoint imputed. With 36--49 as one band (75 cells), lender rankings are unchanged ($\rho=\rhoDTIfive$). \\
+CLTV, LTI & CLTV bands $\le$80, 80--90, 90--95, 95--100, $>$100\%; values $\le$0 or $>$250\% flagged. Loan-to-income $=\text{loan amount}/(1000\times\text{income})$, tertile cuts 2.36 and 3.40. \\
+Cells & 6 $\times$ 5 $\times$ 3 = 90 risk cells, smallest $n=\minCellN$. Extended cells add loan type $\times$ purpose: \nExtCells{} cells; \fallbackShare\% of applications fall back to the risk-cell rate ($n<30$); rankings are unchanged when fallback records are dropped ($\rho=\rhoFallback$). \\
+$O/E$ and $\tau$ & $O=$ denials, $E=\sum_i p_i$, $V=\sum_i p_i(1-p_i)$; sampling variance of $O/E$ is $V/E^2$; $\tau^2=\operatorname{Var}(O/E)-\overline{V/E^2}$. National $O/E=\nationalOE$ (the gap from 1 comes only from fallback records). \\
+Special codes & \fd{NA} (not applicable or not relied on), \fd{Exempt}/\fd{1111} (partially exempt, about 287,000 records per field), \fd{8888}/\fd{9999} (age); kept as categories, never set to zero. Income in thousands; loan amounts on \$10,000 midpoints. \\
+Geography & 50 states and DC; Puerto Rico separate; Guam and the Virgin Islands counted only; records without a state reported separately. Tract income ratio 0 treated as missing; LMI $=$ ratio below 80\%. MSA code 99999 (non-metro) excluded from MSA analyses. \\
+Thresholds & Lenders: $\ge$500 decisioned and $\ge$80\% usable; MSAs: $\ge$1,000 usable; cells: $\ge$30; all varied in Table~\ref{tab:sens}. \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\begin{figure*}[p]
+\centering
+\begin{minipage}[b]{0.46\textwidth}\centering
+\includegraphics[width=0.86\textwidth]{figures/fig_heatmap.pdf}
+\caption{Denial rate (\%) by DTI and CLTV band, usable sample.}\label{fig:heatmap}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.46\textwidth}\centering
+\includegraphics[width=0.86\textwidth]{figures/fig_bunching.pdf}
+\caption{Conventional applications by DTI value: bunching at 49.}\label{fig:bunching}
+\end{minipage}
+\end{figure*}
+
+\begin{table*}[p]
+\begin{minipage}[t]{0.48\textwidth}
+\caption{Sensitivity of lender $O/E$ dispersion to thresholds and scope.}\label{tab:sens}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\textwidth}{Lrrrr}
+\toprule
+Variant & Lenders & Median $O/E$ & $\tau$ & Out 95\% (\%) \\
+\midrule
+\tabin{tables/sensitivity.tex}
+\bottomrule
+\end{tabularx}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.48\textwidth}
+\caption{Field profile excerpt, all \nAll{} records (full profile of 99 fields in the repository).}\label{tab:profile}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrrr}
+\toprule
+Field & \fd{NA} & \fd{Exempt} & Numeric & Other \\
+\midrule
+\tabin{tables/profile.tex}
+\bottomrule
+\multicolumn{5}{l}{$^{a}$ Values 1111, 8888, 9999: reported incomes, also in Numeric.}
+\end{tabular}
+
+
+\vspace{10pt}
+\caption{Sample construction: records left after each step, in the order applied, and records removed by the step. $^{a}$ Includes \nOpenEndExempt{} records whose open-end flag is exempt (\texttt{1111}).}\label{tab:waterfall}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\linewidth}{Lrr}
+\toprule
+Step & Records & Removed \\
+\midrule
+\tabin{tables/waterfall.tex}
+\bottomrule
+\end{tabularx}
+\end{minipage}
+\end{table*}
+
+\begin{figure*}[p]
+\centering
+\begin{minipage}[b]{0.46\textwidth}\centering
+\includegraphics[width=0.86\textwidth]{figures/fig_twoway.pdf}
+\caption{Distribution of two-way lender and MSA effects (clipped at $-30$ and $+45$ points).}\label{fig:twoway}
+\end{minipage}\hfill
+\begin{minipage}[b]{0.46\textwidth}\centering
+\includegraphics[width=0.86\textwidth]{figures/fig_calibration.pdf}
+\caption{Calibration of out-of-fold predictions by decile.}\label{fig:calibration}
+\end{minipage}
+\end{figure*}
+
+\begin{table*}[p]
+\caption{Performance detail: medians in seconds. Pandas W1--W3 run on data already in memory (warm); Spark ``cached'' runs use a table cached beforehand (build time shown separately), ``direct'' runs read Parquet within the action; stopped as in Table~\ref{tab:perf}.}\label{tab:perfdetail}
+\small
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{lrrrrrrrrrrrr}
+\toprule
+& \multicolumn{4}{c}{Pandas} & \multicolumn{8}{c}{Spark} \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-13}
+Size & Load & W1 & W2 & W3 & Start & Build cache & W1 cached & W1 direct & W2 cached & W2 direct & W3 cached & W3 direct \\
+\midrule
+\tabin{tables/perf_detail.tex}
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[p]
+\begin{minipage}[t]{0.52\textwidth}
+\caption{DTI jump test: change in denial rate between adjacent DTI values minus the mean step within 36--49 (percentage points). $^{*}$ 95\% confidence interval excludes zero. Bunching: applications at DTI 49 divided by the mean at 44--48.}\label{tab:jump}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{lrrrrr}
+\toprule
+& Main & Check & \multicolumn{2}{c}{Placebos} & \\
+\cmidrule(lr){2-2}\cmidrule(lr){3-3}\cmidrule(lr){4-5}
+Scope & 49$\to$50--60 & 44$\to$45 & 39$\to$40 & 46$\to$47 & Bunching \\
+\midrule
+\tabin{tables/jump.tex}
+\bottomrule
+\end{tabular}
+
+\vspace{10pt}
+\caption{Further data checks (notebook \texttt{HMDA\_data\_checks}): input fingerprint, cost of the CSV-to-Parquet step, duplicates left in each sample, where missing DTI comes from, and implausible values. No record leaves a sample on these grounds; only the statistics of Table~\ref{tab:dist} skip out-of-range rates and terms.}\label{tab:datachecks}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\linewidth}{Lr}
+\toprule
+Check & Value \\
+\midrule
+\tabin{tables/datachecks.tex}
+\bottomrule
+\end{tabularx}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.46\textwidth}
+\caption{Kitagawa decomposition of denial gaps over 90 risk cells (percentage points, group A minus group B). Last column: cells where A is denied more than B, out of cells with both groups.}\label{tab:kitagawa}
+\footnotesize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{lrrrrrr}
+\toprule
+& & & & \multicolumn{2}{c}{Rate at mix of} & \\
+\cmidrule(lr){5-6}
+A vs B & Gap & Comp. & Rate & A & B & A higher \\
+\midrule
+\tabin{tables/kitagawa.tex}
+\bottomrule
+\end{tabular}
+\end{minipage}
+\end{table*}
+
+\begin{table*}[p]
+\caption{Summary statistics of the financial variables, core sample; every value was computed in both Pandas and PySpark and agrees. Payment-to-income: monthly principal and interest over monthly income. Interest rates outside $[0, 20]$\% and terms outside $(0, 480]$ months are excluded, as in \texttt{rules.yaml}. The large SD of income comes from a few very high reported incomes (Table~\ref{tab:dq}).}\label{tab:dist}
+\small
+\setlength{\tabcolsep}{3.4pt}
+\begin{tabular}{lrrrrrrrrrrrr}
+\toprule
+& & & & & & & & & \multicolumn{4}{c}{Median by loan type} \\
+\cmidrule(lr){10-13}
+Variable, sample & $n$ & Mean & SD & p10 & p25 & Median & p75 & p90 & Conv. & FHA & VA & USDA \\
+\midrule
+\tabin{tables/dist_summary.tex}
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[p]
+\caption{Why caching did not pay off: W1 on the performance table, same machine as Table~\ref{tab:perf}. Full: all 15 columns cached; Cols: only the five W1 reads. Storage memory \cdStorageMax{} GB; times are medians of three runs.}\label{tab:cache}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrrrrrrrr}
+\toprule
+& & \multicolumn{2}{c}{Build (s)} & \multicolumn{2}{c}{Memory (GB)} & Disk & Parts & \multicolumn{3}{c}{W1 time (s)} \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}\cmidrule(lr){9-11}
+Size & Rows (M) & Full & Cols & Full & Cols & (GB) & cached & Parquet & Full & Cols \\
+\midrule
+\tabin{tables/cache.tex}
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[p]
+\centering
+\includegraphics[width=0.96\textwidth]{figures/fig_perf.pdf}
+\caption{Scaling of time and memory. (a) Median time of W1 and W3 in memory: Pandas with the table loaded and Spark on a cached table. (b) The same from disk: Pandas reading the table and Spark reading Parquet within the action. (c) Peak memory of the whole process, including Spark's JVM; the cross marks the Pandas run stopped at the budget while loading the table.}\label{fig:perf}
+\end{figure*}
+
+\begin{table*}[p]
+\centering
+\begin{minipage}{0.55\textwidth}
+\caption{Three independent checks of the results.}\label{tab:verify}
+\footnotesize
+\setlength{\tabcolsep}{3pt}
+\begin{tabularx}{\textwidth}{Lrrc}
+\toprule
+Check & Values & Max.\ rel.\ diff. & Agree \\
+\midrule
+\tabin{tables/verify.tex}
+\bottomrule
+\end{tabularx}
+\end{minipage}
+\end{table*}
+
+
+\end{document}
